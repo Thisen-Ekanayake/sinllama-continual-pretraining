@@ -15,7 +15,8 @@ patience 3, best by eval_loss), adapted to multi-document input:
   * prompt + summary never exceed CTX tokens (llama-3's 8192): the summary
     target is cut and max_new_tokens shrunk to fit.
 Decoding: beams 4, length_penalty 1.0, no n-gram blocking (on a decoder-only
-LM it would also forbid copying from the articles).
+LM it would also forbid copying from the articles). OUT_NGRAM_WORDS=k>0 blocks
+repeated k-word spans inside the generated summary only (out_norepeat.py).
 
 Env overrides:
   M2_LANG=sinhala|english   DATA=dir with <lang>/{train,validation,test}.json
@@ -25,6 +26,7 @@ Env overrides:
   ADAPTER=dir   skip training, generate with this saved adapter
   TRAIN_ONLY=1  train + save the best adapter, no generation
   PREDS=name    predictions file name (default test_preds.jsonl)
+  OUT_NGRAM_WORDS=k  output-only no-repeat span in words (0 = off; tokens via train-summary ratio)
 Usage: python m2ds_ft.py MODEL_DIR OUT_DIR   (SMOKE=1: 6 steps on the longest clusters)
 """
 import gc, glob, json, os, random, sys, time
@@ -34,6 +36,9 @@ import torch.nn.functional as F
 from transformers import (AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig,
                           EarlyStoppingCallback, Trainer, TrainingArguments, set_seed)
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
+from transformers import LogitsProcessorList
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_norepeat import OutputNoRepeat, ngram_tokens
 
 env = os.environ.get
 LANG = env("M2_LANG", "sinhala")
@@ -56,6 +61,8 @@ GEN_TOK = int(env("GEN_TOK", 0))   # >0: batch up to GEN_BS prompts while batch 
 ADAPTER, PREDS = env("ADAPTER"), env("PREDS", "test_preds.jsonl")
 TRAIN_ONLY = env("TRAIN_ONLY") == "1"
 SMOKE = env("SMOKE") == "1"
+OUT_NGRAM_WORDS = float(env("OUT_NGRAM_WORDS", 0))
+NGRAM = 0                                  # tokens; set in main() from OUT_NGRAM_WORDS
 SEP = "|||||"
 
 
@@ -204,8 +211,9 @@ def train(model_dir, out_dir, tok, test_n):
 
 
 def _gen(model, tok, ids, mask, max_new, beams):
+    lp = LogitsProcessorList([OutputNoRepeat(NGRAM, ids.shape[1])] if NGRAM else [])
     with torch.no_grad():
-        return model.generate(input_ids=ids, attention_mask=mask, max_new_tokens=max_new,
+        return model.generate(input_ids=ids, attention_mask=mask, max_new_tokens=max_new, logits_processor=lp,
                               num_beams=beams, length_penalty=1.0, early_stopping=beams > 1, do_sample=False,
                               pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id)
 
@@ -257,8 +265,12 @@ def main(model_dir, out_dir):
         open(path, "w").writelines(good)
     enc_test = [(r, *prompt_ids(tok, r["document"])) for r in test if r["id"] not in done]
     enc_test.sort(key=lambda x: -len(x[1]))          # longest first: OOM shows up at once
+    global NGRAM
+    if OUT_NGRAM_WORDS:
+        NGRAM = ngram_tokens(tok, [r["summary"] for r in read("train")], OUT_NGRAM_WORDS)
     print(f"decoding {len(enc_test)} (already {len(done)}): beams 4, length_penalty 1.0, "
-          f"no n-gram blocking, max_new_tokens <= {MAX_NEW}, ctx {CTX}", flush=True)
+          + (f"output-only no-repeat {NGRAM}-gram ({OUT_NGRAM_WORDS:g} words)" if NGRAM else "no n-gram blocking")
+          + f", max_new_tokens <= {MAX_NEW}, ctx {CTX}", flush=True)
     t0 = time.time()
     with open(path, "a") as f:
         batches, cur = [], []

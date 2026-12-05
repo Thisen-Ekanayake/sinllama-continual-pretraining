@@ -21,6 +21,7 @@ Env overrides (defaults = the original Sinhala SinLlama runs):
   ADAPTER=dir               skip training, generate with this saved adapter
   TRAIN_ONLY=1              train + save the best adapter, no generation
   PREDS=name                predictions file name (default test_preds.jsonl)
+  OUT_NGRAM_WORDS=k         output-only no-repeat span in words (0 = off), see ../m2ds_eval/out_norepeat.py
 Usage: python xlsum_ft.py MODEL_DIR OUT_DIR      (SMOKE=1: 10 steps on the longest articles)
 """
 import gc, json, os, sys, time
@@ -29,6 +30,9 @@ import torch.nn.functional as F
 from transformers import (AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig,
                           EarlyStoppingCallback, Trainer, TrainingArguments, set_seed)
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
+from transformers import LogitsProcessorList
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from out_norepeat import OutputNoRepeat, ngram_tokens
 
 env = os.environ.get
 LANG = env("XL_LANG", "sinhala")
@@ -45,6 +49,7 @@ EVAL_BS, GEN_BS = int(env("EVAL_BS", 4)), int(env("GEN_BS", 2))
 ADAPTER, PREDS = env("ADAPTER"), env("PREDS", "test_preds.jsonl")
 TRAIN_ONLY = env("TRAIN_ONLY") == "1"      # stop after saving the best adapter
 SMOKE = env("SMOKE") == "1"
+OUT_NGRAM_WORDS = float(env("OUT_NGRAM_WORDS", 0))
 
 
 def read(split):
@@ -176,7 +181,9 @@ def main(model_dir, out_dir):
     model.eval()
     model.config.use_cache = True
     tok.padding_side = "left"
-    print(f"decoding: beams 4, length_penalty 0.6, no_repeat_ngram_size {NO_REPEAT}, max_new_tokens {MAX_NEW}", flush=True)
+    ng = ngram_tokens(tok, [r["summary"] for r in read("train")], OUT_NGRAM_WORDS) if OUT_NGRAM_WORDS else 0
+    print(f"decoding: beams 4, length_penalty 0.6, no_repeat_ngram_size {NO_REPEAT}, "
+          f"output-only no-repeat {ng}-gram ({OUT_NGRAM_WORDS:g} words), max_new_tokens {MAX_NEW}", flush=True)
     t0 = time.time()
     with open(f"{out_dir}/{PREDS}", "w") as f:
         for i in range(0, len(test), GEN_BS):
@@ -186,7 +193,8 @@ def main(model_dir, out_dir):
             enc = {"input_ids": torch.tensor([[tok.pad_token_id] * (n - len(x)) + x for x in ids]).cuda(),
                    "attention_mask": torch.tensor([[0] * (n - len(x)) + [1] * len(x) for x in ids]).cuda()}
             with torch.no_grad():
-                gen = model.generate(**enc, max_new_tokens=MAX_NEW, num_beams=4, length_penalty=0.6,
+                lp = LogitsProcessorList([OutputNoRepeat(ng, n)] if ng else [])
+                gen = model.generate(**enc, max_new_tokens=MAX_NEW, num_beams=4, length_penalty=0.6, logits_processor=lp,
                                      no_repeat_ngram_size=NO_REPEAT, early_stopping=True, do_sample=False,
                                      pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id)
             for r, g in zip(batch, gen[:, n:]):
