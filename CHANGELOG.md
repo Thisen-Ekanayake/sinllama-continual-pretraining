@@ -13,8 +13,19 @@ later model is stored too.
 ## [Unreleased]
 
 ### Known issues
-Not fixed in the repo yet. The first group comes from the phase-19 sweep; the rest were found while
-writing `docs/research-history.md` (§2).
+Not fixed in the repo yet. The first two groups come from phases 20 and 19; the rest were found
+while writing `docs/research-history.md` (§2).
+- From the summarization follow-up (phase 20):
+  - **Fine-tuned XL-Sum with the no-repeat constraint covers instruct_mix only.** The other
+    models' XL-Sum adapters were deleted; re-training them would take about 30 h.
+  - **1-shot XL-Sum for llama-3-8b and v01 ran on a RunPod A40**, both with and without the
+    constraint, because the lab box was down. Only 35–86 % of their no-constraint summaries match
+    the lab's word for word (4-bit beam search differs across GPUs and library versions), so
+    compare them only within the A40 runs.
+  - **The judge is a single 9B model**, and the Sinhala texts are judged through NLLB
+    translations.
+  - **v01 does not stop in 1-shot:** all 100 summaries hit the length cap. The constraint removes
+    repetition, not length; that needs a stop rule.
 - From the `SinLlama_instruct_mix` sweep:
   - **The lab-box downstream probes saved no per-item predictions**, so the differences from the
     parent are item counts with no paired test.
@@ -47,6 +58,72 @@ writing `docs/research-history.md` (§2).
     `textbook_mix` or `instruct_mix`.
   - **`uc_instruct` (raw corpus)** has MMLU and PIQA data but no downstream probes or judge, and
     is not in the reports.
+
+## 2026-11-25 – 12-05: Summarization follow-up: 1-shot, LLM judge, decoding fix (phase 20)
+
+### Added
+- **1-shot summarization** of llama-3-8b, `SinLlama_v01`, `SinLlama_wiki_uc_gen_mix` and
+  `SinLlama_instruct_mix` on 100-item samples of XL-Sum and M2DS (Sinhala and English), no
+  fine-tuning (nf4, beam 4, one in-context example). Scripts and outputs in
+  `results/data/sum100_1shot/` (git-ignored).
+  - The ranking is the opposite of the fine-tuned one: the instruction-tuned models lead
+    (XL-Sum R-1, Sinhala/English: wiki_uc_gen_mix 18.46/26.43, instruct_mix 18.90/25.71;
+    v01 14.77/16.27, llama-3-8b 11.01/20.72). v01 never stops writing and llama-3-8b loops in
+    Sinhala, so 1-shot mostly measures instruction following.
+  - Fine-tuning is 10–25 R-1 points higher on the same items.
+  - `summarization/{finetuned,one_shot}/` hold the 32 prediction files under one naming scheme
+    (`.jsonl`, git-ignored); `summarization/judge_prompt.md` is the judge rubric.
+- **LLM judge for summaries:**
+  - `summarization/qwen_judge/` (`8fcd93a`): NLLB-200 3.3B translates the Sinhala texts into
+    English, then Qwen3.5-9B on the lab box scores faithfulness, coverage, conciseness, fluency
+    and overall (1–5) with flags, blind to model and setting. It judged all 3,200 summaries.
+  - Fine-tuned vs 1-shot (`summarization/ft_vs_1shot_significance.py`, `f0d994b`): fine-tuning
+    helps llama-3-8b and v01 a lot (overall +0.7 to +1.6), but for wiki_uc_gen_mix and
+    instruct_mix the Sinhala gain is not significant (+0.22, p = 0.13; +0.18, p = 0.11), and
+    fine-tuned summaries are less faithful (−0.26 to −0.93).
+  - An OpenAI judge run was cancelled on cost after 191 verdicts (`9c8c744`); an API runner for
+    Gemini / OpenAI-compatible endpoints is in `summarization/judge_eval.py` (`838a267`).
+- **Decoding fix: an output-only no-repeat constraint.** Fine-tuned M2DS summaries repeated
+  sentences heavily (Sinhala 52–62 % of predictions).
+  - `m2ds_eval/out_norepeat.py` (`7ede01a`): no 4-word span may occur twice in the generated
+    summary; copying from the source stays allowed. HF's `no_repeat_ngram_size` also covers the
+    prompt on a decoder-only model, which is why the XL-Sum recipe had turned it off.
+    `OUT_NGRAM_WORDS` in `m2ds_ft.py` and `xlsum_ft.py`; off by default.
+  - `m2ds_eval/m2ds_chain_norep.sh` (`ce239e0`) re-trained the 4 models on M2DS with the
+    reported recipe and decoded with the constraint (lab box, 2026-11-28 – 12-03). Results in
+    `results/data/m2ds_norep_lab_20261128/` (git-ignored).
+  - **Fine-tuned M2DS:** Sinhala R-1 +4.45 to +5.55 (e.g. v01 24.50 → 29.59), English +1.31 to
+    +1.97, R-L flat in English; all R-1/R-2 gains p ≤ 1e-4. Predictions with a repeated sentence:
+    Sinhala 52–62 % → ≤ 1.1 %, English 19–24 % → 0 %. The re-trained adapters decoded without
+    the constraint match the reported runs (all p ≥ 0.08), so the gain is the decoding.
+  - **Qwen judge of the full M2DS test sets** (`summarization/qwen_judge_full/`, `84ff0d8`;
+    Sinhala 275, English 500-cluster sample): overall +0.36 to +0.62 (Sinhala) and +0.27 to +0.30
+    (English), all p ≤ 1e-4, from coverage, conciseness and fluency. Faithfulness drops slightly
+    (−0.03 to −0.27) and the hallucination flag rises (Sinhala about 60 % → 70 %).
+  - **Model ranking unchanged:** Sinhala v01 = wiki_uc_gen_mix = instruct_mix > llama-3-8b;
+    English llama-3-8b > the SinLlama models (tied). In Sinhala, instruct_mix is −0.73 R-1 behind
+    its parent (p = 0.034) but +0.21 on judge faithfulness (p = 0.018).
+  - **Fine-tuned XL-Sum:** only instruct_mix's saved adapters were re-decoded; no change
+    (all p ≥ 0.27). The other adapters had been deleted and were not re-trained.
+  - **1-shot, both tasks:** mostly within ±0.5 R-1 at n = 100, except v01 M2DS English
+    16.20 → 22.64, wiki_uc_gen_mix M2DS Sinhala 17.10 → 20.02 and llama-3-8b XL-Sum Sinhala
+    10.74 → 12.42.
+- **Reports:**
+  - new sections in `results/latex/M2DS_Summarization` (Sinhala, English, model steps, judge)
+    and `XLSum_Summarization` (instruct_mix check), generated by
+    `results/data/m2ds_norep_lab_20261128/scripts/make_norep_tex.py`;
+  - `results/latex/Summarization_Before_After`: before/after the constraint for both tasks,
+    fine-tuned and 1-shot, all 4 models (`make_beforeafter_tex.py`). PDFs in `results/pdf/`.
+
+### Fixed
+- `m2ds_chain_norep.sh` (`ce239e0`):
+  - After the lab box rebooted on 2026-12-01, resuming crashed: torch 2.6 loads checkpoints with
+    `weights_only=True` and cannot read the rng state transformers 4.46 saves. The chain's
+    budget fallback then deleted checkpoints 250/300 of llama-3-8b's Sinhala run (about 13 h of
+    training). The chain now sets `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`, and the fallback runs only
+    on CUDA out-of-memory errors.
+  - The XL-Sum Sinhala re-decode inherited the M2DS `DATA` path and failed; `xlsum_si_fix.sh`
+    redid it.
 
 ## 2026-11-19 – 11-24: Bilingual instruction mix (phase 19)
 
