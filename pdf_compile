@@ -1,0 +1,1 @@
+cd /ml/SinLlama_CPT/results/latex && pdflatex -interaction=nonstopmode Summarization_Before_After.tex && pdflatex -interaction=nonstopmode Summarization_Before_After.tex && cp Summarization_Before_After.pdf ../pdf/
